@@ -1,39 +1,6 @@
-import {
-  AndroidConfig,
-  type ConfigPlugin,
-  withAndroidManifest,
-} from 'expo/config-plugins';
+const { AndroidConfig, withAndroidManifest } = require('expo/config-plugins');
 
-interface ManifestPermissionEntry {
-  $: {
-    'android:name': string;
-    'tools:ignore'?: string;
-    'tools:node'?: string;
-  };
-}
-
-interface ManifestServiceProperty {
-  $: {
-    'android:name': string;
-    'android:value': string;
-  };
-}
-
-interface ManifestServiceEntry {
-  $: {
-    'android:name': string;
-    'android:enabled'?: 'true' | 'false';
-    'android:exported'?: 'true' | 'false';
-    'android:foregroundServiceType'?: string;
-    'android:permission'?: string;
-  };
-  property?: ManifestServiceProperty[];
-}
-
-const REQUIRED_PERMISSIONS: readonly {
-  name: string;
-  toolsIgnore?: string;
-}[] = [
+const REQUIRED_PERMISSIONS = [
   { name: 'android.permission.PACKAGE_USAGE_STATS', toolsIgnore: 'ProtectedPermissions' },
   { name: 'android.permission.SYSTEM_ALERT_WINDOW' },
   { name: 'android.permission.FOREGROUND_SERVICE' },
@@ -47,20 +14,14 @@ const SPECIAL_USE_PROPERTY_NAME = 'android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE'
 const SPECIAL_USE_PROPERTY_VALUE =
   'Monitors foreground app usage to enforce user-configured ScrollStop screen time limits';
 
-function ensureUsesPermissions(
-  manifest: AndroidConfig.Manifest.AndroidManifest
-): void {
-  const existing = (manifest.manifest['uses-permission'] ?? []) as ManifestPermissionEntry[];
+function ensureUsesPermissions(manifest) {
+  const existing = manifest.manifest['uses-permission'] ?? [];
 
   for (const permission of REQUIRED_PERMISSIONS) {
-    const matchIndex = existing.findIndex(
-      (entry) => entry.$['android:name'] === permission.name
-    );
+    const matchIndex = existing.findIndex((entry) => entry.$['android:name'] === permission.name);
 
     if (matchIndex === -1) {
-      const attributes: ManifestPermissionEntry['$'] = {
-        'android:name': permission.name,
-      };
+      const attributes = { 'android:name': permission.name };
       if (permission.toolsIgnore !== undefined) {
         attributes['tools:ignore'] = permission.toolsIgnore;
       }
@@ -76,9 +37,7 @@ function ensureUsesPermissions(
   manifest.manifest['uses-permission'] = existing;
 }
 
-function ensureLauncherQueryIntent(
-  manifest: AndroidConfig.Manifest.AndroidManifest
-): void {
+function ensureLauncherQueryIntent(manifest) {
   const queries = manifest.manifest.queries ?? [];
   const hasLauncherIntent = queries.some((query) =>
     (query.intent ?? []).some((intent) => {
@@ -106,13 +65,11 @@ function ensureLauncherQueryIntent(
   manifest.manifest.queries = queries;
 }
 
-function ensureMonitorService(
-  manifest: AndroidConfig.Manifest.AndroidManifest
-): void {
+function ensureMonitorService(manifest) {
   const mainApplication = AndroidConfig.Manifest.getMainApplicationOrThrow(manifest);
-  const services = (mainApplication.service ?? []) as ManifestServiceEntry[];
+  const services = mainApplication.service ?? [];
 
-  const serviceEntry: ManifestServiceEntry = {
+  const serviceEntry = {
     $: {
       'android:name': MONITOR_SERVICE_NAME,
       'android:enabled': 'true',
@@ -142,7 +99,7 @@ function ensureMonitorService(
   mainApplication.service = services;
 }
 
-export const withScrollStopNative: ConfigPlugin = (config) => {
+const withScrollStopNative = (config) => {
   return withAndroidManifest(config, (modConfig) => {
     const manifest = AndroidConfig.Manifest.ensureToolsAvailable(modConfig.modResults);
     ensureUsesPermissions(manifest);
@@ -153,4 +110,4 @@ export const withScrollStopNative: ConfigPlugin = (config) => {
   });
 };
 
-export default withScrollStopNative;
+module.exports = withScrollStopNative;
