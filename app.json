@@ -1,5 +1,6 @@
 {
   "expo": {
+    "owner": "scrollstop",
     "name": "ScrollStop",
     "slug": "scrollstop",
     "version": "1.0.0",
@@ -28,6 +29,7 @@
     "plugins": [
       "expo-router",
       "expo-notifications",
+      "./plugins/withScrollStopNative.js",
       [
         "expo-splash-screen",
         {

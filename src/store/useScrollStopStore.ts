@@ -53,6 +53,7 @@ export interface ScrollStopStoreState extends ScrollStopPersistedState {
   markThresholdFired: (threshold: InterventionThreshold, now?: Date) => void;
   setTodayAppUsage: (usage: AppUsageRecord[]) => void;
   recordInterventionEvent: (event: InterventionEvent) => void;
+  resetLocalStorage: () => Promise<void>;
 }
 
 function clampMaxBonusHours(value: number): number {
@@ -276,6 +277,14 @@ export const useScrollStopStore = create<ScrollStopStoreState>()(
         set((state) => ({
           todayInterventions: [...state.todayInterventions, event],
         }));
+      },
+
+      resetLocalStorage: async (): Promise<void> => {
+        await AsyncStorage.removeItem(SCROLLSTOP_STORAGE_KEY);
+        set({
+          ...createInitialPersistedState(),
+          _hasHydrated: true,
+        });
       },
     }),
     {
