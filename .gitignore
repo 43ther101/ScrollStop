@@ -42,5 +42,5 @@ example
 /ios
 /android
 
-.gradle/
-modules/*/android/build/
+.gradle
+modules/*/android/build
