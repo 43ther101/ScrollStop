@@ -1,6 +1,5 @@
 {
   "expo": {
-    "owner": "scrollstop",
     "name": "ScrollStop",
     "slug": "scrollstop",
     "version": "1.0.0",
@@ -41,6 +40,17 @@
     ],
     "experiments": {
       "typedRoutes": true
-    }
+    },
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "faaa4a5b-c2af-4caf-9059-76136159a94c"
+      }
+    },
+    "owner": "scrollstop"
   }
 }
