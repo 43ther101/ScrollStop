@@ -1,7 +1,8 @@
 import * as Haptics from 'expo-haptics';
 import { useCallback, useMemo, useState } from 'react';
 
-import { getLocalDateKey } from '@/services/midnightResetService';
+import { getLocalDateKey, getNextLocalMidnight } from '@/services/midnightResetService';
+import { screenTimeProvider } from '@/services/screenTime';
 import {
   TASK_PRESETS,
   type NewTaskInput,
@@ -14,6 +15,7 @@ import {
   selectHasHydrated,
   selectMaxBonusHoursPerDay,
   selectRemainingBaseMinutes,
+  selectRemainingBonusMinutes,
   selectTasks,
 } from '@/store/selectors';
 import { useScrollStopStore } from '@/store/useScrollStopStore';
@@ -118,6 +120,14 @@ export function useTasksController(): TasksController {
       const result = useScrollStopStore.getState().awardBonusHour(taskId);
       if (result.granted) {
         haptic(Haptics.NotificationFeedbackType.Success);
+        const remainingBonusMinutes = selectRemainingBonusMinutes(useScrollStopStore.getState());
+        screenTimeProvider
+          .syncBonusMinutes(remainingBonusMinutes, getNextLocalMidnight().toISOString())
+          .catch((error: unknown): void => {
+            if (__DEV__) {
+              console.warn('[ScrollStop] Bonus sync failed:', error);
+            }
+          });
         setFeedback({
           tone: 'success',
           message: `+${result.minutesAdded}m bonus hour unlocked. It expires at midnight.`,

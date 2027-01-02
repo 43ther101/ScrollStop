@@ -7,6 +7,7 @@ import {
   type ScreenTimePermissionStatus,
   screenTimeProvider,
 } from '@/services/screenTime';
+import { useScrollStopStore } from '@/store/useScrollStopStore';
 
 const INITIAL_PERMISSIONS: ScreenTimePermissionStatus = {
   usageAccessGranted: false,
@@ -76,6 +77,16 @@ export function useScreenTimePermissions(): UseScreenTimePermissionsResult {
     setErrorMessage(null);
     try {
       if (isMonitoring) {
+        const budget = useScrollStopStore.getState().dailyBudget;
+        const remainingTotal =
+          Math.max(0, budget.baseLimitMinutes - budget.baseUsedMinutes) +
+          Math.max(0, budget.bonusMinutesEarned - budget.bonusMinutesUsed);
+        if (remainingTotal <= 0) {
+          setErrorMessage(
+            'Monitoring stays on until you earn a bonus hour or the limit resets at midnight.'
+          );
+          return;
+        }
         await screenTimeProvider.stopMonitoringService();
         setIsMonitoring(false);
       } else {

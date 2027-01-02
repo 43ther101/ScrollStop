@@ -17,11 +17,11 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.Process
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.TimeZone
+import java.util.Calendar
+import kotlin.math.max
+import kotlin.math.min
 
 class ScrollStopMonitorService : Service() {
   companion object {
@@ -29,6 +29,16 @@ class ScrollStopMonitorService : Service() {
     const val KEY_RESTRICTED_PACKAGES = "restricted_packages"
     const val KEY_IS_LOCKED_OUT = "is_locked_out"
     const val KEY_LOCKOUT_UNTIL_ISO = "lockout_until_iso"
+
+    // Enforcement state synced from JS (syncEnforcementStateAsync / syncBonusMinutesAsync).
+    const val KEY_DATE_KEY = "enf_date_key"
+    const val KEY_REMAINING_BUDGET_MS = "enf_remaining_budget_ms"
+    const val KEY_CAN_EARN_BONUS = "enf_can_earn_bonus"
+    const val KEY_CONSUMED_MS = "enf_consumed_since_sync_ms"
+    const val KEY_BONUS_REMAINING_MS = "enf_bonus_remaining_ms"
+    const val KEY_BONUS_EXPIRES_ISO = "enf_bonus_expires_iso"
+
+    const val DEFAULT_DAILY_BUDGET_MS = 120L * 60_000L
 
     const val ACTION_START = "expo.modules.scrollstopscreentime.ACTION_START_MONITORING"
     const val ACTION_STOP = "expo.modules.scrollstopscreentime.ACTION_STOP_MONITORING"
@@ -41,15 +51,38 @@ class ScrollStopMonitorService : Service() {
     private const val CHANNEL_NAME = "ScrollStop Monitoring"
     private const val NOTIFICATION_ID = 4102
     private const val POLL_INTERVAL_MS = 2000L
-    private const val QUERY_WINDOW_MS = 10_000L
-    private const val LOCKOUT_COOLDOWN_MS = 2500L
+    private const val MAX_TICK_CREDIT_MS = 5000L
+    private const val EVENT_OVERLAP_MS = 1000L
+    private const val MAX_EVENT_LOOKBACK_MS = 3_600_000L
 
     @Volatile
     var isRunning: Boolean = false
 
+    fun currentDateKey(nowMs: Long = System.currentTimeMillis()): String {
+      val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
+      return String.format(
+        java.util.Locale.US,
+        "%04d-%02d-%02d",
+        cal.get(Calendar.YEAR),
+        cal.get(Calendar.MONTH) + 1,
+        cal.get(Calendar.DAY_OF_MONTH)
+      )
+    }
+
+    private fun startOfLocalDayMs(nowMs: Long): Long {
+      val cal = Calendar.getInstance().apply {
+        timeInMillis = nowMs
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+      }
+      return cal.timeInMillis
+    }
+
     fun createLockoutIntent(context: Context, packageName: String, untilIso: String): Intent {
       val uri = Uri.parse(
-        "scrollstop://lockout?app=${Uri.encode(packageName)}&until=${Uri.encode(untilIso)}"
+        "scrollstop://lockout?pkg=${Uri.encode(packageName)}&until=${Uri.encode(untilIso)}"
       )
       return Intent(Intent.ACTION_VIEW, uri).apply {
         setPackage(context.packageName)
@@ -89,12 +122,20 @@ class ScrollStopMonitorService : Service() {
   private val handler = Handler(Looper.getMainLooper())
   private var restrictedPackages: Set<String> = emptySet()
   private var isLockedOut: Boolean = false
-  private var lockoutUntilIso: String = ""
-  private var lastLockoutLaunchMs: Long = 0L
+
+  private var lastPollMs: Long = 0L
+  private var lastEventQueryMs: Long = 0L
+  private var lastProcessedEventTimeMs: Long = 0L
+  private var currentForegroundPackage: String? = null
+  private var currentForegroundClass: String? = null
 
   private val pollRunnable = object : Runnable {
     override fun run() {
-      pollForegroundApp()
+      try {
+        pollForegroundApp()
+      } catch (_: Exception) {
+        // Never let a single bad tick kill the monitoring loop.
+      }
       handler.postDelayed(this, POLL_INTERVAL_MS)
     }
   }
@@ -114,6 +155,7 @@ class ScrollStopMonitorService : Service() {
     startAsForeground()
     isRunning = true
 
+    lastPollMs = 0L
     handler.removeCallbacks(pollRunnable)
     handler.post(pollRunnable)
 
@@ -124,12 +166,14 @@ class ScrollStopMonitorService : Service() {
 
   override fun onDestroy() {
     handler.removeCallbacks(pollRunnable)
+    LockoutOverlayManager.hide()
     isRunning = false
     super.onDestroy()
   }
 
   private fun stopMonitoring() {
     handler.removeCallbacks(pollRunnable)
+    LockoutOverlayManager.hide()
     isRunning = false
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
       stopForeground(STOP_FOREGROUND_REMOVE)
@@ -161,16 +205,13 @@ class ScrollStopMonitorService : Service() {
       }
 
       if (intent.hasExtra(EXTRA_LOCKOUT_UNTIL_ISO)) {
-        lockoutUntilIso = intent.getStringExtra(EXTRA_LOCKOUT_UNTIL_ISO) ?: ""
-        editor.putString(KEY_LOCKOUT_UNTIL_ISO, lockoutUntilIso)
-      } else {
-        lockoutUntilIso = prefs.getString(KEY_LOCKOUT_UNTIL_ISO, "") ?: ""
+        val untilIso = intent.getStringExtra(EXTRA_LOCKOUT_UNTIL_ISO) ?: ""
+        editor.putString(KEY_LOCKOUT_UNTIL_ISO, untilIso)
       }
       editor.apply()
     } else {
       restrictedPackages = prefs.getStringSet(KEY_RESTRICTED_PACKAGES, emptySet())?.toSet() ?: emptySet()
       isLockedOut = prefs.getBoolean(KEY_IS_LOCKED_OUT, false)
-      lockoutUntilIso = prefs.getString(KEY_LOCKOUT_UNTIL_ISO, "") ?: ""
     }
   }
 
@@ -215,7 +256,7 @@ class ScrollStopMonitorService : Service() {
 
     val smallIcon = applicationInfo.icon.takeIf { it != 0 } ?: android.R.drawable.ic_lock_idle_lock
     val statusText = if (isLockedOut) {
-      "Daily limit reached — restricted apps paused"
+      "Daily limit reached - restricted apps paused"
     } else {
       "Monitoring ${restrictedPackages.size} restricted app(s)"
     }
@@ -240,110 +281,177 @@ class ScrollStopMonitorService : Service() {
       .build()
   }
 
+  /**
+   * One 2-second enforcement tick. All state lives in SharedPreferences so the RN module's
+   * syncEnforcementStateAsync / syncBonusMinutesAsync writes take effect on the next tick.
+   */
   private fun pollForegroundApp() {
-    // Re-read preferences so updates from the RN module take effect immediately
     val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val nowMs = System.currentTimeMillis()
+    val elapsedMs = if (lastPollMs == 0L) {
+      0L
+    } else {
+      min(max(0L, nowMs - lastPollMs), MAX_TICK_CREDIT_MS)
+    }
+    lastPollMs = nowMs
+
     restrictedPackages = prefs.getStringSet(KEY_RESTRICTED_PACKAGES, emptySet())?.toSet() ?: emptySet()
-    isLockedOut = prefs.getBoolean(KEY_IS_LOCKED_OUT, false)
-    lockoutUntilIso = prefs.getString(KEY_LOCKOUT_UNTIL_ISO, "") ?: ""
+    var locked = prefs.getBoolean(KEY_IS_LOCKED_OUT, false)
+    var consumedMs = prefs.getLong(KEY_CONSUMED_MS, 0L)
+    var remainingBudgetMs = prefs.getLong(KEY_REMAINING_BUDGET_MS, DEFAULT_DAILY_BUDGET_MS)
+    val canEarnBonus = prefs.getBoolean(KEY_CAN_EARN_BONUS, false)
+    val storedDateKey = prefs.getString(KEY_DATE_KEY, "") ?: ""
+    val todayKey = currentDateKey(nowMs)
 
-    if (!isLockedOut || restrictedPackages.isEmpty()) {
+    val editor = prefs.edit()
+    var dirty = false
+
+    if (storedDateKey != todayKey) {
+      if (storedDateKey.isNotEmpty()) {
+        // Local day rolled over: fresh budget, lock lifted, nothing consumed yet.
+        locked = false
+        consumedMs = 0L
+        remainingBudgetMs = DEFAULT_DAILY_BUDGET_MS
+        editor.putBoolean(KEY_IS_LOCKED_OUT, false)
+        editor.putLong(KEY_CONSUMED_MS, 0L)
+        editor.putLong(KEY_REMAINING_BUDGET_MS, DEFAULT_DAILY_BUDGET_MS)
+        editor.putLong(KEY_BONUS_REMAINING_MS, 0L)
+        editor.putString(KEY_BONUS_EXPIRES_ISO, "")
+      }
+      editor.putString(KEY_DATE_KEY, todayKey)
+      dirty = true
+    }
+
+    val topPackage = if (hasUsageAccessPermission(applicationContext)) {
+      updateForegroundPackage(nowMs)
+    } else {
+      null
+    }
+
+    val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+    val isInteractive = powerManager?.isInteractive ?: true
+
+    val isRestrictedTop = topPackage != null &&
+      topPackage != applicationContext.packageName &&
+      restrictedPackages.contains(topPackage)
+
+    if (!isInteractive || !isRestrictedTop || topPackage == null) {
+      // Screen off, Home, ScrollStop, dialer, system UI, or any unrestricted app: never block.
+      LockoutOverlayManager.hide()
+      if (dirty) {
+        editor.apply()
+      }
       return
     }
 
-    val now = System.currentTimeMillis()
-    if (isLockoutExpired(lockoutUntilIso, now)) {
-      return
+    if (!locked) {
+      consumedMs += elapsedMs
+      editor.putLong(KEY_CONSUMED_MS, consumedMs)
+      dirty = true
+      if (consumedMs >= remainingBudgetMs) {
+        locked = true
+        editor.putBoolean(KEY_IS_LOCKED_OUT, true)
+      }
     }
 
-    if (!hasUsageAccessPermission(applicationContext)) {
-      return
+    if (dirty) {
+      editor.apply()
     }
 
-    val foregroundPackage = detectForegroundPackage(now) ?: return
-    if (foregroundPackage == applicationContext.packageName) {
-      return
+    if (locked) {
+      LockoutOverlayManager.show(
+        applicationContext,
+        topPackage,
+        resolveAppLabel(topPackage),
+        canEarnBonus
+      )
+    } else {
+      LockoutOverlayManager.hide()
     }
-    if (!restrictedPackages.contains(foregroundPackage)) {
-      return
-    }
-    if (now - lastLockoutLaunchMs < LOCKOUT_COOLDOWN_MS) {
-      return
-    }
-
-    lastLockoutLaunchMs = now
-    launchLockoutScreen(foregroundPackage, lockoutUntilIso)
   }
 
-  private fun detectForegroundPackage(nowMs: Long): String? {
+  /**
+   * Tracks the current foreground package incrementally from UsageEvents so a long session in
+   * one app (no new events) is still detected.
+   */
+  private fun updateForegroundPackage(nowMs: Long): String? {
     val usageStatsManager =
-      getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return null
-    val events = usageStatsManager.queryEvents(nowMs - QUERY_WINDOW_MS, nowMs) ?: return null
-    val event = UsageEvents.Event()
-    var lastPackage: String? = null
-    var lastTimestamp = 0L
+      getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return currentForegroundPackage
 
-    val resumeEventType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+    if (lastProcessedEventTimeMs > nowMs) {
+      lastProcessedEventTimeMs = 0L
+      lastEventQueryMs = 0L
+    }
+
+    val fromMs = if (lastEventQueryMs == 0L) {
+      max(startOfLocalDayMs(nowMs), nowMs - MAX_EVENT_LOOKBACK_MS)
+    } else {
+      max(lastEventQueryMs - EVENT_OVERLAP_MS, nowMs - MAX_EVENT_LOOKBACK_MS)
+    }
+    val events = usageStatsManager.queryEvents(fromMs, nowMs) ?: return currentForegroundPackage
+    lastEventQueryMs = nowMs
+
+    val event = UsageEvents.Event()
+    val resumedType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       UsageEvents.Event.ACTIVITY_RESUMED
     } else {
       @Suppress("DEPRECATION")
       UsageEvents.Event.MOVE_TO_FOREGROUND
     }
+    val pausedType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      UsageEvents.Event.ACTIVITY_PAUSED
+    } else {
+      @Suppress("DEPRECATION")
+      UsageEvents.Event.MOVE_TO_BACKGROUND
+    }
+
+    // Snapshot previous cutoff so EVENT_OVERLAP_MS never replays prior events, while same-ms
+    // PAUSED + RESUMED pairs within a single query batch are both processed in order.
+    val previousCutoffMs = lastProcessedEventTimeMs
+    var newestEventTimeMs = lastProcessedEventTimeMs
 
     while (events.hasNextEvent()) {
       events.getNextEvent(event)
-      if (event.eventType == resumeEventType && event.timeStamp >= lastTimestamp) {
-        lastTimestamp = event.timeStamp
-        lastPackage = event.packageName
+      if (event.timeStamp <= previousCutoffMs) {
+        continue
       }
-    }
-
-    return lastPackage
-  }
-
-  private fun isLockoutExpired(untilIso: String, nowMs: Long): Boolean {
-    if (untilIso.isBlank()) {
-      return false
-    }
-    val parsedMs = parseIsoTimestampMs(untilIso) ?: return false
-    return parsedMs <= nowMs
-  }
-
-  private fun parseIsoTimestampMs(iso: String): Long? {
-    val patterns = arrayOf(
-      "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
-      "yyyy-MM-dd'T'HH:mm:ss'Z'"
-    )
-    for (pattern in patterns) {
-      try {
-        val formatter = SimpleDateFormat(pattern, Locale.US).apply {
-          timeZone = TimeZone.getTimeZone("UTC")
-        }
-        val parsed: Date? = formatter.parse(iso)
-        if (parsed != null) {
-          return parsed.time
-        }
-      } catch (_: Exception) {
-        // Try next ISO format pattern
+      if (event.timeStamp > newestEventTimeMs) {
+        newestEventTimeMs = event.timeStamp
       }
-    }
-    return null
-  }
-
-  private fun launchLockoutScreen(targetPackage: String, untilIso: String) {
-    val lockoutIntent = createLockoutIntent(applicationContext, targetPackage, untilIso)
-    try {
-      applicationContext.startActivity(lockoutIntent)
-    } catch (_: Exception) {
-      val fallbackIntent = packageManager.getLaunchIntentForPackage(applicationContext.packageName)
-      if (fallbackIntent != null) {
-        fallbackIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        try {
-          applicationContext.startActivity(fallbackIntent)
-        } catch (_: Exception) {
-          // Avoid crashing the foreground service if the OS blocks background activity launch
+      val pkg = event.packageName ?: continue
+      when (event.eventType) {
+        resumedType -> {
+          currentForegroundPackage = pkg
+          currentForegroundClass = event.className
+        }
+        pausedType -> {
+          if (
+            currentForegroundPackage == pkg &&
+            (currentForegroundClass == null ||
+              event.className == null ||
+              currentForegroundClass == event.className)
+          ) {
+            currentForegroundPackage = null
+            currentForegroundClass = null
+          }
         }
       }
+    }
+    lastProcessedEventTimeMs = newestEventTimeMs
+    return currentForegroundPackage
+  }
+
+  private fun resolveAppLabel(targetPackage: String): String {
+    return try {
+      val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        packageManager.getApplicationInfo(targetPackage, PackageManager.ApplicationInfoFlags.of(0L))
+      } else {
+        @Suppress("DEPRECATION")
+        packageManager.getApplicationInfo(targetPackage, 0)
+      }
+      packageManager.getApplicationLabel(info).toString().ifBlank { targetPackage }
+    } catch (_: PackageManager.NameNotFoundException) {
+      targetPackage
     }
   }
 }

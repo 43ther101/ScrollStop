@@ -1,6 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -12,9 +13,12 @@ import {
 import * as Haptics from 'expo-haptics';
 import {
   BatteryCharging,
+  ChevronDown,
+  ChevronUp,
   Clock,
   FlaskConical,
   Layers,
+  Lock,
   Minus,
   Plus,
   RefreshCw,
@@ -34,6 +38,7 @@ import {
   simulateResetLocalStorage,
 } from '@/services/devSimulatorService';
 import type { InstalledAppInfo, PermissionKind } from '@/services/screenTime';
+import { screenTimeProvider } from '@/services/screenTime';
 import {
   selectBudgetStatus,
   selectDailyBudget,
@@ -87,6 +92,31 @@ export default function SettingsScreen(): React.JSX.Element {
 
   const [devSimulatorEnabled, setDevSimulatorEnabled] = useState<boolean>(true);
   const [simulatorFeedback, setSimulatorFeedback] = useState<string | null>(null);
+  const [manufacturer, setManufacturer] = useState<string>('');
+  const [oemGuideExpanded, setOemGuideExpanded] = useState<boolean | null>(null);
+
+  const isLockedOut = budgetStatus.isLockedOut;
+  const isVivo = /vivo|iqoo/i.test(manufacturer);
+  const showOemGuide = Platform.OS === 'android';
+  const oemExpanded = oemGuideExpanded ?? isVivo;
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') {
+      return;
+    }
+    let isMounted = true;
+    screenTimeProvider
+      .getDeviceManufacturer()
+      .then((value) => {
+        if (isMounted) {
+          setManufacturer(value);
+        }
+      })
+      .catch((): void => undefined);
+    return (): void => {
+      isMounted = false;
+    };
+  }, []);
 
   const triggerHaptic = (): void => {
     if (!settings.hapticsEnabled) {
@@ -101,6 +131,9 @@ export default function SettingsScreen(): React.JSX.Element {
   };
 
   const handleToggleMonitoring = (): void => {
+    if (isMonitoring && isLockedOut) {
+      return;
+    }
     triggerHaptic();
     void toggleMonitoring();
   };
@@ -111,6 +144,9 @@ export default function SettingsScreen(): React.JSX.Element {
   };
 
   const handleToggleApp = (app: InstalledAppInfo, currentlyRestricted: boolean): void => {
+    if (isLockedOut && currentlyRestricted) {
+      return;
+    }
     triggerHaptic();
     toggleRestrictedApp({
       packageName: app.packageName,
@@ -281,6 +317,7 @@ export default function SettingsScreen(): React.JSX.Element {
             </View>
             <Pressable
               accessibilityRole="button"
+              disabled={isMonitoring && isLockedOut}
               onPress={handleToggleMonitoring}
               style={({ pressed }) => [
                 styles.primaryButton,
@@ -288,7 +325,7 @@ export default function SettingsScreen(): React.JSX.Element {
                   backgroundColor: isMonitoring ? colors.surfaceSubtle : colors.primary,
                   borderColor: isMonitoring ? colors.border : colors.primary,
                   borderWidth: 1,
-                  opacity: pressed ? 0.85 : 1,
+                  opacity: isMonitoring && isLockedOut ? 0.4 : pressed ? 0.85 : 1,
                 },
               ]}
             >
@@ -302,6 +339,16 @@ export default function SettingsScreen(): React.JSX.Element {
               </Text>
             </Pressable>
           </View>
+
+          {isLockedOut ? (
+            <View style={[styles.lockNotice, { backgroundColor: colors.criticalBg }]}>
+              <Lock size={16} color={colors.critical} />
+              <Text style={[styles.lockNoticeText, { color: colors.critical }]}>
+                Locked: restricted apps and monitoring stay locked until you earn a bonus hour or
+                the limit resets at midnight. You can still add new apps.
+              </Text>
+            </View>
+          ) : null}
         </View>
 
         {/* Restricted Apps Picker */}
@@ -348,6 +395,7 @@ export default function SettingsScreen(): React.JSX.Element {
                     </View>
                     <Switch
                       value={isRestricted}
+                      disabled={isLockedOut && isRestricted}
                       onValueChange={() => handleToggleApp(app, isRestricted)}
                       trackColor={{ false: colors.border, true: colors.primary }}
                       thumbColor={colors.surface}
@@ -358,6 +406,60 @@ export default function SettingsScreen(): React.JSX.Element {
             })
           )}
         </View>
+
+        {/* OEM Background Survival */}
+        {showOemGuide ? (
+          <View
+            style={[
+              styles.card,
+              {
+                backgroundColor: colors.surface,
+                borderColor: isVivo ? colors.warning : colors.border,
+              },
+            ]}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ expanded: oemExpanded }}
+              onPress={() => setOemGuideExpanded(!oemExpanded)}
+              style={styles.sectionHeaderRow}
+            >
+              <View style={styles.sectionTitleGroup}>
+                <BatteryCharging size={20} color={isVivo ? colors.warning : colors.primary} />
+                <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>
+                  OEM Background Survival
+                </Text>
+              </View>
+              {oemExpanded ? (
+                <ChevronUp size={18} color={colors.textSecondary} />
+              ) : (
+                <ChevronDown size={18} color={colors.textSecondary} />
+              )}
+            </Pressable>
+            {isVivo ? (
+              <Text style={[styles.sectionDescription, { color: colors.warning }]}>
+                vivo / OriginOS detected: it aggressively stops background services, so complete
+                these steps or lockouts may stop working.
+              </Text>
+            ) : null}
+            {oemExpanded ? (
+              <View style={styles.oemSteps}>
+                <Text style={[styles.rowSubtitle, { color: colors.textSecondary }]}>
+                  1. Battery → Background power consumption management → Don&apos;t restrict
+                  background power usage
+                </Text>
+                <Text style={[styles.rowSubtitle, { color: colors.textSecondary }]}>
+                  2. Privacy / Permission management → Autostart / Associated startup → Enable
+                  ScrollStop
+                </Text>
+                <Text style={[styles.rowSubtitle, { color: colors.textSecondary }]}>
+                  3. Lock ScrollStop in Recents so Clear All does not force-stop the monitoring
+                  service
+                </Text>
+              </View>
+            ) : null}
+          </View>
+        ) : null}
 
         {/* Budget & Preferences */}
         <View
@@ -897,6 +999,22 @@ const styles = StyleSheet.create({
   themeChipText: {
     fontSize: 13,
     fontWeight: '600',
+  },
+  lockNotice: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    borderRadius: 10,
+    padding: 10,
+  },
+  lockNoticeText: {
+    flex: 1,
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: '600',
+  },
+  oemSteps: {
+    gap: 8,
   },
   simulatorBody: {
     gap: 12,

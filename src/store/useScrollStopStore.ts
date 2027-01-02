@@ -92,6 +92,18 @@ function extractRestrictedPackageNames(apps: RestrictedApp[]): string[] {
   return apps.filter((app) => app.isRestricted).map((app) => app.packageName);
 }
 
+function isBudgetExhausted(state: Pick<ScrollStopStoreState, 'dailyBudget'>): boolean {
+  const budget = state.dailyBudget;
+  const remainingBase = Math.max(0, budget.baseLimitMinutes - budget.baseUsedMinutes);
+  const remainingBonus = Math.max(0, budget.bonusMinutesEarned - budget.bonusMinutesUsed);
+  return remainingBase + remainingBonus <= 0;
+}
+
+function removesRestrictedPackage(previousPackages: string[], nextPackages: string[]): boolean {
+  const nextSet = new Set(nextPackages);
+  return previousPackages.some((pkg) => !nextSet.has(pkg));
+}
+
 function computePendingBaselinePackages(
   previousPackages: string[],
   nextPackages: string[],
@@ -274,6 +286,13 @@ export const useScrollStopStore = create<ScrollStopStoreState>()(
 
         set((state) => {
           const nextPackages = extractRestrictedPackageNames(apps);
+          // Tamper resistance: while locked out, restricted apps cannot be removed.
+          if (
+            isBudgetExhausted(state) &&
+            removesRestrictedPackage(state.settings.restrictedAppPackages, nextPackages)
+          ) {
+            return {};
+          }
           return {
             restrictedApps: apps,
             settings: {
@@ -308,6 +327,12 @@ export const useScrollStopStore = create<ScrollStopStoreState>()(
                     : item
                 );
           const nextPackages = extractRestrictedPackageNames(nextApps);
+          if (
+            isBudgetExhausted(state) &&
+            removesRestrictedPackage(state.settings.restrictedAppPackages, nextPackages)
+          ) {
+            return {};
+          }
 
           return {
             restrictedApps: nextApps,
@@ -337,6 +362,19 @@ export const useScrollStopStore = create<ScrollStopStoreState>()(
           };
           if (partial.maxBonusHoursPerDay !== undefined) {
             nextSettings.maxBonusHoursPerDay = clampMaxBonusHours(partial.maxBonusHoursPerDay);
+          }
+          if (
+            partial.restrictedAppPackages !== undefined &&
+            isBudgetExhausted(state) &&
+            removesRestrictedPackage(
+              state.settings.restrictedAppPackages,
+              partial.restrictedAppPackages
+            )
+          ) {
+            // Keep every already-restricted app while locked out; additions stay allowed.
+            nextSettings.restrictedAppPackages = Array.from(
+              new Set([...state.settings.restrictedAppPackages, ...partial.restrictedAppPackages])
+            );
           }
           if (partial.restrictedAppPackages === undefined) {
             return { settings: nextSettings };
@@ -584,7 +622,8 @@ export const useScrollStopStore = create<ScrollStopStoreState>()(
           ),
         });
 
-        // TODO(phase-4-native-sync): Call screenTimeProvider.syncBonusMinutes(bonusMinutesRemaining, expiresAtIso) once implemented in Kotlin.
+        // Native enforcement is synced by useTasksController (syncBonusMinutes) and
+        // useNativeEnforcementSync; the store never calls async native code inside a mutation.
 
         return { granted: true, minutesAdded: BONUS_HOUR_MINUTES };
       },

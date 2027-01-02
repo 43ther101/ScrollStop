@@ -24,6 +24,21 @@ export interface MonitoringConfig {
   lockoutUntilIso?: string;
 }
 
+export interface EnforcementState {
+  dateKey: string;
+  restrictedPackages: string[];
+  remainingBudgetMs: number;
+  isLockedOut: boolean;
+  canEarnBonus: boolean;
+}
+
+export interface EnforcementSnapshot {
+  dateKey: string;
+  isLockedOut: boolean;
+  remainingBudgetMs: number;
+  consumedMs: number;
+}
+
 export interface ScreenTimeProvider {
   readonly isNative: boolean;
   checkPermissions(): Promise<ScreenTimePermissionStatus>;
@@ -35,4 +50,8 @@ export interface ScreenTimeProvider {
   stopMonitoringService(): Promise<boolean>;
   triggerLockout(appId: string, untilIso: string): Promise<boolean>;
   isMonitoringServiceRunning(): Promise<boolean>;
+  syncEnforcementState(state: EnforcementState): Promise<boolean>;
+  getEnforcementState(): Promise<EnforcementSnapshot>;
+  syncBonusMinutes(bonusMinutesRemaining: number, expiresAtIso: string): Promise<boolean>;
+  getDeviceManufacturer(): Promise<string>;
 }

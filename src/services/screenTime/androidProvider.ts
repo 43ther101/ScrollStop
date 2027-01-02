@@ -1,5 +1,7 @@
 import { getNextLocalMidnight } from '@/services/midnightResetService';
 import type {
+  EnforcementSnapshot,
+  EnforcementState,
   InstalledAppInfo,
   MonitoringConfig,
   PermissionKind,
@@ -12,14 +14,18 @@ import type { AppCategory, AppUsageRecord, RestrictedApp } from '@/types/scrolls
 
 import {
   checkPermissionsAsync,
+  getEnforcementStateAsync,
   getInstalledAppsAsync,
   getUsageStatsAsync,
+  getDeviceManufacturer,
   isMonitoringServiceRunningAsync,
   openBatteryOptimizationSettingsAsync,
   openOverlaySettingsAsync,
   openUsageAccessSettingsAsync,
   startMonitoringServiceAsync,
   stopMonitoringServiceAsync,
+  syncBonusMinutesAsync,
+  syncEnforcementStateAsync,
   triggerLockoutAsync,
 } from '../../../modules/scrollstop-screen-time';
 
@@ -178,5 +184,21 @@ export const androidScreenTimeProvider: ScreenTimeProvider = {
 
   async isMonitoringServiceRunning(): Promise<boolean> {
     return isMonitoringServiceRunningAsync();
+  },
+
+  async syncEnforcementState(state: EnforcementState): Promise<boolean> {
+    return syncEnforcementStateAsync(state);
+  },
+
+  async getEnforcementState(): Promise<EnforcementSnapshot> {
+    return getEnforcementStateAsync();
+  },
+
+  async syncBonusMinutes(bonusMinutesRemaining: number, expiresAtIso: string): Promise<boolean> {
+    return syncBonusMinutesAsync(bonusMinutesRemaining, expiresAtIso);
+  },
+
+  async getDeviceManufacturer(): Promise<string> {
+    return getDeviceManufacturer();
   },
 };

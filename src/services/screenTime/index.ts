@@ -26,4 +26,6 @@ export type {
   PermissionKind,
   ScreenTimePermissionStatus,
   ScreenTimeProvider,
+  EnforcementSnapshot,
+  EnforcementState,
 } from '@/services/screenTime/types';

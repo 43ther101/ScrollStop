@@ -21,7 +21,7 @@ import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToInt
+import kotlin.math.round
 
 class ScrollStopScreenTimeModule : Module() {
   private val context: Context
@@ -135,6 +135,7 @@ class ScrollStopScreenTimeModule : Module() {
         Context.MODE_PRIVATE
       )
       prefs.edit()
+        .putString(ScrollStopMonitorService.KEY_DATE_KEY, ScrollStopMonitorService.currentDateKey())
         .putBoolean(ScrollStopMonitorService.KEY_IS_LOCKED_OUT, true)
         .putString(ScrollStopMonitorService.KEY_LOCKOUT_UNTIL_ISO, untilIso)
         .apply()
@@ -155,6 +156,113 @@ class ScrollStopScreenTimeModule : Module() {
     AsyncFunction("isMonitoringServiceRunningAsync") {
       return@AsyncFunction ScrollStopMonitorService.isRunning
     }
+
+    AsyncFunction("syncEnforcementStateAsync") { state: Map<String, Any> ->
+      return@AsyncFunction syncEnforcementState(state)
+    }
+
+    AsyncFunction("getEnforcementStateAsync") {
+      return@AsyncFunction getEnforcementState()
+    }
+
+    AsyncFunction("syncBonusMinutesAsync") { bonusMinutesRemaining: Int, expiresAtIso: String ->
+      return@AsyncFunction syncBonusMinutes(bonusMinutesRemaining, expiresAtIso)
+    }
+
+    Function("getDeviceManufacturer") {
+      return@Function Build.MANUFACTURER ?: ""
+    }
+  }
+
+  private fun getEnforcementState(): Map<String, Any> {
+    val prefs = context.getSharedPreferences(
+      ScrollStopMonitorService.PREFS_NAME,
+      Context.MODE_PRIVATE
+    )
+    val dateKey = prefs.getString(ScrollStopMonitorService.KEY_DATE_KEY, "") ?: ""
+    val isLockedOut = prefs.getBoolean(ScrollStopMonitorService.KEY_IS_LOCKED_OUT, false)
+    val remainingBudgetMs = prefs.getLong(
+      ScrollStopMonitorService.KEY_REMAINING_BUDGET_MS,
+      ScrollStopMonitorService.DEFAULT_DAILY_BUDGET_MS
+    )
+    val consumedMs = prefs.getLong(ScrollStopMonitorService.KEY_CONSUMED_MS, 0L)
+
+    return mapOf(
+      "dateKey" to dateKey,
+      "isLockedOut" to isLockedOut,
+      "remainingBudgetMs" to remainingBudgetMs,
+      "consumedMs" to consumedMs
+    )
+  }
+
+  private fun syncEnforcementState(state: Map<String, Any>): Boolean {
+    val dateKey = state["dateKey"] as? String ?: return false
+    val restricted = (state["restrictedPackages"] as? List<*>)
+      ?.filterIsInstance<String>()
+      ?.toSet()
+      ?: emptySet()
+    val remainingBudgetMs = max(0L, (state["remainingBudgetMs"] as? Number)?.toLong() ?: return false)
+    val isLockedOut = state["isLockedOut"] as? Boolean ?: false
+    val canEarnBonus = state["canEarnBonus"] as? Boolean ?: false
+
+    val prefs = context.getSharedPreferences(
+      ScrollStopMonitorService.PREFS_NAME,
+      Context.MODE_PRIVATE
+    )
+    val previousDateKey = prefs.getString(ScrollStopMonitorService.KEY_DATE_KEY, "") ?: ""
+    val previousLocked = prefs.getBoolean(ScrollStopMonitorService.KEY_IS_LOCKED_OUT, false)
+    val previousRemainingMs = prefs.getLong(ScrollStopMonitorService.KEY_REMAINING_BUDGET_MS, -1L)
+
+    // A lock set natively (real-time countdown) is sticky within the day until the JS budget
+    // genuinely grows (bonus) - a stale JS snapshot must not lift it.
+    val keepNativeLock = previousDateKey == dateKey &&
+      previousLocked &&
+      !isLockedOut &&
+      remainingBudgetMs <= previousRemainingMs
+
+    val editor = prefs.edit()
+      .putString(ScrollStopMonitorService.KEY_DATE_KEY, dateKey)
+      .putStringSet(ScrollStopMonitorService.KEY_RESTRICTED_PACKAGES, restricted)
+      .putBoolean(ScrollStopMonitorService.KEY_CAN_EARN_BONUS, canEarnBonus)
+    if (!keepNativeLock) {
+      editor
+        .putLong(ScrollStopMonitorService.KEY_REMAINING_BUDGET_MS, remainingBudgetMs)
+        .putBoolean(ScrollStopMonitorService.KEY_IS_LOCKED_OUT, isLockedOut)
+        .putLong(ScrollStopMonitorService.KEY_CONSUMED_MS, 0L)
+    }
+    editor.apply()
+
+    if (!isLockedOut && !keepNativeLock) {
+      LockoutOverlayManager.hide()
+    }
+    return true
+  }
+
+  /**
+   * A bonus hour is only earnable once the base budget is exhausted, so while it is active the
+   * bonus minutes are the entire remaining budget.
+   */
+  private fun syncBonusMinutes(bonusMinutesRemaining: Int, expiresAtIso: String): Boolean {
+    val bonusMs = max(0, bonusMinutesRemaining).toLong() * 60_000L
+    val editor = context.getSharedPreferences(
+      ScrollStopMonitorService.PREFS_NAME,
+      Context.MODE_PRIVATE
+    ).edit()
+      .putLong(ScrollStopMonitorService.KEY_BONUS_REMAINING_MS, bonusMs)
+      .putString(ScrollStopMonitorService.KEY_BONUS_EXPIRES_ISO, expiresAtIso)
+
+    if (bonusMinutesRemaining > 0) {
+      editor
+        .putBoolean(ScrollStopMonitorService.KEY_IS_LOCKED_OUT, false)
+        .putLong(ScrollStopMonitorService.KEY_REMAINING_BUDGET_MS, bonusMs)
+        .putLong(ScrollStopMonitorService.KEY_CONSUMED_MS, 0L)
+    }
+    editor.apply()
+
+    if (bonusMinutesRemaining > 0) {
+      LockoutOverlayManager.hide()
+    }
+    return true
   }
 
   private fun isIgnoringBatteryOptimizations(): Boolean {
@@ -389,7 +497,7 @@ class ScrollStopScreenTimeModule : Module() {
       stats.packageName
     }
     val category = classifyAppCategory(stats.packageName, appName, appInfo)
-    val minutesUsed = max(1, (stats.totalMs / 60_000.0).roundToInt())
+    val minutesUsed = round(stats.totalMs / 60_000.0).toInt()
     val lastUsedMs = if (stats.lastUsedMs > 0L) stats.lastUsedMs else System.currentTimeMillis()
     val firstUsedMs = if (stats.firstUsedMs > 0L) stats.firstUsedMs else lastUsedMs
     val peakHour = findPeakHour(stats.hourDurationsMs)

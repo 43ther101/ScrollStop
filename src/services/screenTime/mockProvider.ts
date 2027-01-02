@@ -1,4 +1,6 @@
 import type {
+  EnforcementSnapshot,
+  EnforcementState,
   InstalledAppInfo,
   MonitoringConfig,
   PermissionKind,
@@ -233,5 +235,30 @@ export const mockScreenTimeProvider: ScreenTimeProvider = {
 
   async isMonitoringServiceRunning(): Promise<boolean> {
     return mockState.monitoringRunning;
+  },
+
+  async syncEnforcementState(_state: EnforcementState): Promise<boolean> {
+    return true;
+  },
+
+  async getEnforcementState(): Promise<EnforcementSnapshot> {
+    const { dailyBudget } = useScrollStopStore.getState();
+    const remainingMinutes =
+      Math.max(0, dailyBudget.baseLimitMinutes - dailyBudget.baseUsedMinutes) +
+      Math.max(0, dailyBudget.bonusMinutesEarned - dailyBudget.bonusMinutesUsed);
+    return {
+      dateKey: dailyBudget.dateKey,
+      isLockedOut: remainingMinutes <= 0,
+      remainingBudgetMs: remainingMinutes * 60_000,
+      consumedMs: 0,
+    };
+  },
+
+  async syncBonusMinutes(_bonusMinutesRemaining: number, _expiresAtIso: string): Promise<boolean> {
+    return true;
+  },
+
+  async getDeviceManufacturer(): Promise<string> {
+    return '';
   },
 };

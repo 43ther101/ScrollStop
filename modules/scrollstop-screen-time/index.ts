@@ -27,6 +27,21 @@ export interface NativeAppUsageRecord {
   peakHour?: number;
 }
 
+export interface NativeEnforcementState {
+  dateKey: string;
+  restrictedPackages: string[];
+  remainingBudgetMs: number;
+  isLockedOut: boolean;
+  canEarnBonus: boolean;
+}
+
+export interface NativeEnforcementSnapshot {
+  dateKey: string;
+  isLockedOut: boolean;
+  remainingBudgetMs: number;
+  consumedMs: number;
+}
+
 export interface ScrollStopScreenTimeNativeModule {
   checkPermissionsAsync(): Promise<NativePermissionStatus>;
   openUsageAccessSettingsAsync(): Promise<boolean>;
@@ -42,6 +57,10 @@ export interface ScrollStopScreenTimeNativeModule {
   stopMonitoringServiceAsync(): Promise<boolean>;
   triggerLockoutAsync(appId: string, untilIso: string): Promise<boolean>;
   isMonitoringServiceRunningAsync(): Promise<boolean>;
+  syncEnforcementStateAsync(state: NativeEnforcementState): Promise<boolean>;
+  getEnforcementStateAsync(): Promise<NativeEnforcementSnapshot>;
+  syncBonusMinutesAsync(bonusMinutesRemaining: number, expiresAtIso: string): Promise<boolean>;
+  getDeviceManufacturer(): string;
 }
 
 const nativeModule =
@@ -109,4 +128,26 @@ export async function isMonitoringServiceRunningAsync(): Promise<boolean> {
     return false;
   }
   return nativeModule.isMonitoringServiceRunningAsync();
+}
+
+export async function syncEnforcementStateAsync(state: NativeEnforcementState): Promise<boolean> {
+  return getRequiredNativeModule().syncEnforcementStateAsync(state);
+}
+
+export async function getEnforcementStateAsync(): Promise<NativeEnforcementSnapshot> {
+  return getRequiredNativeModule().getEnforcementStateAsync();
+}
+
+export async function syncBonusMinutesAsync(
+  bonusMinutesRemaining: number,
+  expiresAtIso: string
+): Promise<boolean> {
+  return getRequiredNativeModule().syncBonusMinutesAsync(bonusMinutesRemaining, expiresAtIso);
+}
+
+export function getDeviceManufacturer(): string {
+  if (nativeModule === null) {
+    return '';
+  }
+  return nativeModule.getDeviceManufacturer();
 }
