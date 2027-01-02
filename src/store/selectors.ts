@@ -1,7 +1,9 @@
 import { getMsUntilLocalMidnight } from '@/services/midnightResetService';
 import type { ScrollStopStoreState } from '@/store/useScrollStopStore';
 import type {
+  BonusTask,
   BudgetStatus,
+  ThemePreference,
   DailyBudgetState,
   DailyHistoryEntry,
   RestrictedApp,
@@ -59,6 +61,35 @@ export function selectBudgetStatus(
     canEarnBonus,
     msUntilMidnight,
   };
+}
+
+// Primitive/stable selectors: safe to subscribe to directly (no fresh objects).
+export function selectRemainingBaseMinutes(state: BudgetStatusInput): number {
+  return Math.max(0, state.dailyBudget.baseLimitMinutes - state.dailyBudget.baseUsedMinutes);
+}
+
+export function selectRemainingBonusMinutes(state: BudgetStatusInput): number {
+  return Math.max(0, state.dailyBudget.bonusMinutesEarned - state.dailyBudget.bonusMinutesUsed);
+}
+
+export function selectBonusHoursEarnedToday(state: BudgetStatusInput): number {
+  return state.dailyBudget.bonusHoursEarnedToday;
+}
+
+export function selectMaxBonusHoursPerDay(state: BudgetStatusInput): number {
+  return state.settings.maxBonusHoursPerDay;
+}
+
+export function selectTasks(state: ScrollStopStoreState): BonusTask[] {
+  return state.tasks;
+}
+
+export function selectHapticsEnabled(state: ScrollStopStoreState): boolean {
+  return state.settings.hapticsEnabled;
+}
+
+export function selectThemePreference(state: ScrollStopStoreState): ThemePreference {
+  return state.settings.theme;
 }
 
 export function selectHasHydrated(state: ScrollStopStoreState): boolean {

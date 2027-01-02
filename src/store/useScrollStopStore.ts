@@ -3,13 +3,23 @@ import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
 
 import {
+  BONUS_HOUR_MINUTES,
   createDailyHistoryEntry,
   createFreshDailyBudget,
   getLocalDateKey,
   shouldResetForNewDay,
 } from '@/services/midnightResetService';
+import {
+  createTaskId,
+  normalizeNewTask,
+  verifyTaskCompletion,
+  type NewTaskInput,
+  type TaskActionResult,
+  type TaskVerificationPayload,
+} from '@/services/taskVerificationService';
 import type {
   AppUsageRecord,
+  BonusGrantResult,
   BonusTask,
   DailyBudgetState,
   DailyHistoryEntry,
@@ -53,6 +63,18 @@ export interface ScrollStopStoreState extends ScrollStopPersistedState {
   markThresholdFired: (threshold: InterventionThreshold, now?: Date) => void;
   setTodayAppUsage: (usage: AppUsageRecord[]) => void;
   recordInterventionEvent: (event: InterventionEvent) => void;
+  addTask: (input: NewTaskInput) => BonusTask | null;
+  removeTask: (taskId: string) => void;
+  startTask: (taskId: string, now?: Date) => void;
+  cancelTask: (taskId: string) => void;
+  pauseTask: (taskId: string, now?: Date) => void;
+  resumeTask: (taskId: string, now?: Date) => void;
+  completeTask: (
+    taskId: string,
+    payload: TaskVerificationPayload,
+    now?: Date
+  ) => TaskActionResult;
+  awardBonusHour: (taskId: string) => BonusGrantResult;
   resetLocalStorage: () => Promise<void>;
 }
 
@@ -277,6 +299,191 @@ export const useScrollStopStore = create<ScrollStopStoreState>()(
         set((state) => ({
           todayInterventions: [...state.todayInterventions, event],
         }));
+      },
+
+      addTask: (input: NewTaskInput): BonusTask | null => {
+        if (!get()._hasHydrated) {
+          return null;
+        }
+        const normalized = normalizeNewTask(input);
+        if (!normalized) {
+          return null;
+        }
+        const task: BonusTask = { ...normalized, id: createTaskId() };
+        set((state) => ({ tasks: [...state.tasks, task] }));
+        return task;
+      },
+
+      removeTask: (taskId: string): void => {
+        if (!get()._hasHydrated) {
+          return;
+        }
+        set((state) => ({
+          tasks: state.tasks.filter((task) => task.id !== taskId || task.bonusGranted),
+        }));
+      },
+
+      startTask: (taskId: string, now: Date = new Date()): void => {
+        if (!get()._hasHydrated) {
+          return;
+        }
+        set((state) => ({
+          tasks: state.tasks.map((task) =>
+            task.id === taskId && task.status === 'pending'
+              ? {
+                  ...task,
+                  status: 'in_progress',
+                  startedAtIso: now.toISOString(),
+                  pausedAtIso: undefined,
+                  accumulatedPausedMs: 0,
+                }
+              : task
+          ),
+        }));
+      },
+
+      pauseTask: (taskId: string, now: Date = new Date()): void => {
+        if (!get()._hasHydrated) {
+          return;
+        }
+        set((state) => ({
+          tasks: state.tasks.map((task) =>
+            task.id === taskId && task.status === 'in_progress' && !task.pausedAtIso
+              ? { ...task, pausedAtIso: now.toISOString() }
+              : task
+          ),
+        }));
+      },
+
+      resumeTask: (taskId: string, now: Date = new Date()): void => {
+        if (!get()._hasHydrated) {
+          return;
+        }
+        set((state) => ({
+          tasks: state.tasks.map((task) => {
+            if (task.id !== taskId || task.status !== 'in_progress' || !task.pausedAtIso) {
+              return task;
+            }
+            const pausedMs = Math.max(0, now.getTime() - Date.parse(task.pausedAtIso));
+            return {
+              ...task,
+              pausedAtIso: undefined,
+              accumulatedPausedMs: (task.accumulatedPausedMs ?? 0) + pausedMs,
+            };
+          }),
+        }));
+      },
+
+      cancelTask: (taskId: string): void => {
+        if (!get()._hasHydrated) {
+          return;
+        }
+        set((state) => ({
+          tasks: state.tasks.map((task) =>
+            task.id === taskId && task.status === 'in_progress'
+              ? {
+                  ...task,
+                  status: 'pending',
+                  startedAtIso: undefined,
+                  pausedAtIso: undefined,
+                  accumulatedPausedMs: undefined,
+                }
+              : task
+          ),
+        }));
+      },
+
+      completeTask: (
+        taskId: string,
+        payload: TaskVerificationPayload,
+        now: Date = new Date()
+      ): TaskActionResult => {
+        if (!get()._hasHydrated) {
+          return { ok: false, error: 'Still loading your data. Try again in a moment.' };
+        }
+        const task = get().tasks.find((item) => item.id === taskId);
+        if (!task) {
+          return { ok: false, error: 'This task no longer exists.' };
+        }
+        if (task.status === 'completed') {
+          return { ok: false, error: 'This task is already completed.' };
+        }
+        const verification = verifyTaskCompletion(task, payload, now);
+        if (!verification.ok) {
+          return { ok: false, error: verification.error };
+        }
+        set((state) => ({
+          tasks: state.tasks.map((item) =>
+            item.id === taskId ? { ...item, ...verification.patch } : item
+          ),
+        }));
+        return { ok: true };
+      },
+
+      awardBonusHour: (taskId: string): BonusGrantResult => {
+        // 'task_not_verified' is the only BonusGrantResult reason that fits an
+        // unhydrated store or a missing/invalid task id.
+        const rejected = (reason: BonusGrantResult['reason']): BonusGrantResult => ({
+          granted: false,
+          minutesAdded: 0,
+          reason,
+        });
+
+        if (!get()._hasHydrated) {
+          return rejected('task_not_verified');
+        }
+        if (typeof taskId !== 'string' || taskId.length === 0) {
+          return rejected('task_not_verified');
+        }
+
+        const now = new Date();
+        get().checkAndApplyMidnightReset(now);
+
+        const state = get();
+        const task = state.tasks.find((item) => item.id === taskId);
+        if (!task) {
+          return rejected('task_not_verified');
+        }
+
+        const { dailyBudget, settings } = state;
+        const remainingBaseMinutes = Math.max(
+          0,
+          dailyBudget.baseLimitMinutes - dailyBudget.baseUsedMinutes
+        );
+        if (task.bonusGranted) {
+          return rejected('already_claimed');
+        }
+        if (remainingBaseMinutes > 0) {
+          return rejected('base_not_exhausted');
+        }
+        if (dailyBudget.bonusHoursEarnedToday >= settings.maxBonusHoursPerDay) {
+          return rejected('daily_cap_reached');
+        }
+        if (
+          task.status !== 'completed' ||
+          !task.completedAtIso ||
+          Number.isNaN(Date.parse(task.completedAtIso)) ||
+          getLocalDateKey(new Date(task.completedAtIso)) !== dailyBudget.dateKey
+        ) {
+          return rejected('task_not_verified');
+        }
+
+        set({
+          dailyBudget: {
+            ...dailyBudget,
+            // Bonus minutes expire when the midnight reset builds a fresh budget.
+            bonusMinutesEarned: dailyBudget.bonusMinutesEarned + BONUS_HOUR_MINUTES,
+            bonusHoursEarnedToday: dailyBudget.bonusHoursEarnedToday + 1,
+            lastUpdatedIso: now.toISOString(),
+          },
+          tasks: state.tasks.map((item) =>
+            item.id === taskId ? { ...item, bonusGranted: true } : item
+          ),
+        });
+
+        // TODO(phase-4-native-sync): Call screenTimeProvider.syncBonusMinutes(bonusMinutesRemaining, expiresAtIso) once implemented in Kotlin.
+
+        return { granted: true, minutesAdded: BONUS_HOUR_MINUTES };
       },
 
       resetLocalStorage: async (): Promise<void> => {

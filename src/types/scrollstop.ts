@@ -92,6 +92,8 @@ export interface BonusTask {
   status: BonusTaskStatus;
   targetDurationMinutes?: number;
   startedAtIso?: string;
+  pausedAtIso?: string; // Set while a focus timer is paused
+  accumulatedPausedMs?: number; // Total paused time of a focus timer
   completedAtIso?: string;
   checklistItems?: string[];
   reflectionNote?: string;
