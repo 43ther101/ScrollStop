@@ -49,6 +49,8 @@ export interface ScrollStopPersistedState {
   todayInterventions: InterventionEvent[];
   tasks: BonusTask[];
   dailyHistory: DailyHistoryEntry[];
+  lastSyncedMinutesByPackage: Record<string, number>;
+  pendingBaselinePackages: string[];
 }
 
 export interface ScrollStopStoreState extends ScrollStopPersistedState {
@@ -56,6 +58,7 @@ export interface ScrollStopStoreState extends ScrollStopPersistedState {
   setHasHydrated: (hydrated: boolean) => void;
   checkAndApplyMidnightReset: (now?: Date) => boolean;
   recordUsageMinutes: (minutesDelta: number, now?: Date) => void;
+  syncNativeUsage: (records: AppUsageRecord[], now?: Date) => void;
   setRestrictedApps: (apps: RestrictedApp[]) => void;
   toggleRestrictedApp: (app: RestrictedApp) => void;
   updateSettings: (partial: Partial<UserSettings>) => void;
@@ -89,6 +92,27 @@ function extractRestrictedPackageNames(apps: RestrictedApp[]): string[] {
   return apps.filter((app) => app.isRestricted).map((app) => app.packageName);
 }
 
+function computePendingBaselinePackages(
+  previousPackages: string[],
+  nextPackages: string[],
+  baseline: Record<string, number>,
+  pending: string[]
+): string[] {
+  const nextSet = new Set(nextPackages);
+  const previousSet = new Set(previousPackages);
+  const result = pending.filter((pkg) => nextSet.has(pkg));
+  for (const pkg of nextPackages) {
+    if (
+      !previousSet.has(pkg) &&
+      !Object.prototype.hasOwnProperty.call(baseline, pkg) &&
+      !result.includes(pkg)
+    ) {
+      result.push(pkg);
+    }
+  }
+  return result;
+}
+
 function createInitialPersistedState(): ScrollStopPersistedState {
   const now = new Date();
   return {
@@ -99,6 +123,8 @@ function createInitialPersistedState(): ScrollStopPersistedState {
     todayInterventions: [],
     tasks: [],
     dailyHistory: [],
+    lastSyncedMinutesByPackage: {},
+    pendingBaselinePackages: [],
   };
 }
 
@@ -147,6 +173,8 @@ export const useScrollStopStore = create<ScrollStopStoreState>()(
           todayAppUsage: [],
           todayInterventions: [],
           dailyHistory: updatedHistory,
+          lastSyncedMinutesByPackage: {},
+          pendingBaselinePackages: [],
         });
 
         return true;
@@ -191,18 +219,75 @@ export const useScrollStopStore = create<ScrollStopStoreState>()(
         });
       },
 
+      syncNativeUsage: (records: AppUsageRecord[], now: Date = new Date()): void => {
+        if (!get()._hasHydrated) {
+          return;
+        }
+
+        get().checkAndApplyMidnightReset(now);
+
+        const state = get();
+        const restricted = new Set(state.settings.restrictedAppPackages);
+        const currentDateKey = state.dailyBudget.dateKey;
+        const nextBaseline: Record<string, number> = { ...state.lastSyncedMinutesByPackage };
+        const pending = new Set(state.pendingBaselinePackages);
+        const seeded = new Set<string>();
+        let delta = 0;
+        for (const record of records) {
+          if (
+            !restricted.has(record.packageName) ||
+            record.dateKey !== currentDateKey ||
+            !Number.isFinite(record.minutesUsed)
+          ) {
+            continue;
+          }
+          const prev = nextBaseline[record.packageName] ?? 0;
+          if (pending.has(record.packageName)) {
+            seeded.add(record.packageName);
+          } else {
+            delta += Math.max(0, record.minutesUsed - prev);
+          }
+          nextBaseline[record.packageName] = Math.max(prev, record.minutesUsed);
+        }
+        // Pending packages with no record today are seeded at their existing baseline (or 0).
+        for (const pkg of pending) {
+          if (!seeded.has(pkg)) {
+            nextBaseline[pkg] = Math.max(nextBaseline[pkg] ?? 0, 0);
+          }
+        }
+
+        set({
+          todayAppUsage: records,
+          lastSyncedMinutesByPackage: nextBaseline,
+          pendingBaselinePackages: [],
+        });
+
+        if (delta > 0) {
+          get().recordUsageMinutes(delta, now);
+        }
+      },
+
       setRestrictedApps: (apps: RestrictedApp[]): void => {
         if (!get()._hasHydrated) {
           return;
         }
 
-        set((state) => ({
-          restrictedApps: apps,
-          settings: {
-            ...state.settings,
-            restrictedAppPackages: extractRestrictedPackageNames(apps),
-          },
-        }));
+        set((state) => {
+          const nextPackages = extractRestrictedPackageNames(apps);
+          return {
+            restrictedApps: apps,
+            settings: {
+              ...state.settings,
+              restrictedAppPackages: nextPackages,
+            },
+            pendingBaselinePackages: computePendingBaselinePackages(
+              state.settings.restrictedAppPackages,
+              nextPackages,
+              state.lastSyncedMinutesByPackage,
+              state.pendingBaselinePackages
+            ),
+          };
+        });
       },
 
       toggleRestrictedApp: (app: RestrictedApp): void => {
@@ -222,13 +307,20 @@ export const useScrollStopStore = create<ScrollStopStoreState>()(
                     ? { ...item, isRestricted: !item.isRestricted }
                     : item
                 );
+          const nextPackages = extractRestrictedPackageNames(nextApps);
 
           return {
             restrictedApps: nextApps,
             settings: {
               ...state.settings,
-              restrictedAppPackages: extractRestrictedPackageNames(nextApps),
+              restrictedAppPackages: nextPackages,
             },
+            pendingBaselinePackages: computePendingBaselinePackages(
+              state.settings.restrictedAppPackages,
+              nextPackages,
+              state.lastSyncedMinutesByPackage,
+              state.pendingBaselinePackages
+            ),
           };
         });
       },
@@ -246,7 +338,18 @@ export const useScrollStopStore = create<ScrollStopStoreState>()(
           if (partial.maxBonusHoursPerDay !== undefined) {
             nextSettings.maxBonusHoursPerDay = clampMaxBonusHours(partial.maxBonusHoursPerDay);
           }
-          return { settings: nextSettings };
+          if (partial.restrictedAppPackages === undefined) {
+            return { settings: nextSettings };
+          }
+          return {
+            settings: nextSettings,
+            pendingBaselinePackages: computePendingBaselinePackages(
+              state.settings.restrictedAppPackages,
+              nextSettings.restrictedAppPackages,
+              state.lastSyncedMinutesByPackage,
+              state.pendingBaselinePackages
+            ),
+          };
         });
       },
 
@@ -506,6 +609,8 @@ export const useScrollStopStore = create<ScrollStopStoreState>()(
         todayInterventions: state.todayInterventions,
         tasks: state.tasks,
         dailyHistory: state.dailyHistory,
+        lastSyncedMinutesByPackage: state.lastSyncedMinutesByPackage,
+        pendingBaselinePackages: state.pendingBaselinePackages,
       }),
       merge: (
         persistedState: unknown,

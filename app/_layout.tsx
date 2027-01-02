@@ -3,9 +3,11 @@ import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 
 import { useMidnightReset } from '@/hooks/useMidnightReset';
+import { useUsageSync } from '@/hooks/useUsageSync';
 
 export default function RootLayout(): React.JSX.Element {
   useMidnightReset();
+  useUsageSync();
 
   return (
     <>
